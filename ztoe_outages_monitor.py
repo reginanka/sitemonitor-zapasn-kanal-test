@@ -2307,7 +2307,7 @@ def build_cancel_message(items: List[Tuple[dict, dict]]) -> List[str]:
     if early:
         msgs.extend(_pack_cancel_items(
             early,
-            "✅ <b>Аварійні роботи завершили раніше запланованого періоду по твоїх адресах:</b>",
+            "✅ <b>Роботи завершили раніше запланованого періоду по твоїх адресах:</b>",
         ))
     return msgs
 
