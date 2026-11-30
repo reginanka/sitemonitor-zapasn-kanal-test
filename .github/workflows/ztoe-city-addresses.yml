@@ -1,0 +1,38 @@
+name: ZTOE city addresses
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ztoe-city-addresses
+  cancel-in-progress: false
+
+jobs:
+  addresses:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      ZTOE_API_BASE: ${{ secrets.ZTOE_API_BASE }}
+      CITY_NAME: ${{ secrets.CITY_NAME }}
+      ZTOE_BOT_TOKEN: ${{ secrets.ZTOE_BOT_TOKEN }}
+      TELEGRAM_LOG_CHANNEL_ID: ${{ secrets.TELEGRAM_LOG_CHANNEL_ID }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "httpx~=0.26.0"
+
+      - name: City addresses to log group
+        run: python ztoe_city_addresses.py
+        
