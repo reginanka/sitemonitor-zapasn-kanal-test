@@ -1043,9 +1043,26 @@ def format_schedule_block_for_notify(
     de = str(outage.get("dateEvent") or outage.get("date_from") or "")
     dp = str(outage.get("datePlanIn") or outage.get("date_to") or "")
     self_piece = _interval_on_day(de, dp, ymd)
+    # Тип саме тієї події, про яку зараз сповіщаємо (для тега внизу).
+    self_kind: Optional[str] = None
     if self_piece:
         # outage з API / notify може не мати тих самих ключів, що mongo-doc
         kind = _classify_mongo_outage(outage)
+        # Фактичний старт планових робіт — завжди ремонт, не аварія.
+        # ЖОЕ часто дублює план у /pw_accidents з typeOff=1; без цього
+        # блок графіка ставив (⚠️Аварія) на плановий старт.
+        if outage.get("_actual_start_only"):
+            kind = "repair"
+        elif kind is None and type_family(outage.get("typeOff")) == "planned":
+            kind = "repair"
+        elif (
+            kind == "emergency"
+            and type_family(outage.get("typeOff")) == "planned"
+        ):
+            # Агрегат узяв плановий typeOff, але класифікатор інколи
+            # бачить emergency через switchSubReason / сирі поля.
+            kind = "repair"
+        self_kind = kind
         if kind is None:
             # ГПВ не додаємо сюди — вони вже в scheduled
             pass
@@ -1056,6 +1073,10 @@ def format_schedule_block_for_notify(
         else:
             other.append(self_piece)
     emerg = _subtract_intervals(_merge_intervals(emerg), scheduled)
+    # Той самий інтервал, що вже в repair (план / фактичний старт),
+    # не лишаємо в emergency — інакше тег стає «Аварія».
+    if self_piece and self_kind == "repair":
+        emerg = _subtract_intervals(emerg, [self_piece])
     repair = _subtract_intervals(
         _merge_intervals(repair), scheduled + emerg
     )
@@ -1099,12 +1120,29 @@ def format_schedule_block_for_notify(
     # Немає погодинних, є лише аварія/ремонт → цитата з годинами (без згортання)
     if not scheduled and extra_lines and all_merged:
         tags = []
-        if emerg:
-            tags.append("⚠️Аварія")
-        if repair:
-            tags.append("🛠Ремонт")
-        if other:
-            tags.append("⚪Інше")
+        # Пріоритет типу поточної події: фактичний старт плану / ремонт
+        # не повинні показуватись як «Аварія» лише через дубль у accidents.
+        if self_kind == "repair" or outage.get("_actual_start_only"):
+            if repair:
+                tags.append("🛠Ремонт")
+            if emerg:
+                tags.append("⚠️Аварія")
+            if other:
+                tags.append("⚪Інше")
+        else:
+            if emerg:
+                tags.append("⚠️Аварія")
+            if repair:
+                tags.append("🛠Ремонт")
+            if other:
+                tags.append("⚪Інше")
+        if not tags:
+            if emerg:
+                tags.append("⚠️Аварія")
+            if repair:
+                tags.append("🛠Ремонт")
+            if other:
+                tags.append("⚪Інше")
         tag_s = f" ({tags[0]})" if len(tags) == 1 else f" ({', '.join(tags)})"
         ranges = ", ".join(f"{a}-{b}" for a, b in all_merged)
         summary = f"<u>{ranges}</u> ({_fmt_duration(_total_minutes(all_merged))}){tag_s}"
