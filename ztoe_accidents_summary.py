@@ -4,7 +4,9 @@
 
 - Тягне всі записи з /pw_accidents
 - Залишає лише справжні аварії (ГАВ/СГАВ) і лише ті, що ЗАРАЗ активні
-  (dateEvent ≤ now ≤ datePlanIn; якщо datePlanIn немає — після початку)
+  (dateEvent ≤ now ≤ datePlanIn за київським wall-clock API; без datePlanIn — після початку)
+- Для мапи (блок repairs): ті самі accidents без аварій/ГПВ + /pw_accident_planeds,
+  теж лише активні зараз; бот/канал planeds не бачать
 - Рахує унікальні вулиці / нас. пункти по РЕМ
 - Сортує РЕМ за часткою району без світла (% вулиць), не за старою карткою
 - Під кожним РЕМ — населені пункти: % РЕМ і % вимкнення самого н.п.
@@ -1633,38 +1635,53 @@ def is_real_accident(doc: dict) -> bool:
     return t == 1
 
 
+def _parse_api_dt(s) -> datetime | None:
+    """Парсить ISO з API. Повертає aware datetime без нормалізації поясу."""
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _kyiv_wall(dt: datetime) -> datetime:
+    """Годинник з API як київський, навіть якщо в ISO стоїть +00:00.
+
+    Та сама домовленість, що в ztoe_outages_monitor: ЖОЕ кладе 08:00–17:00
+    робочого дня, а суфікс зони часто хибний (+00:00 замість Europe/Kyiv).
+    """
+    return dt.replace(tzinfo=None).replace(tzinfo=KYIV)
+
+
 def is_currently_active(doc: dict, now: datetime | None = None) -> bool:
     """
-    True, якщо зараз (now) знаходиться в проміжку [dateEvent, datePlanIn].
-    Якщо datePlanIn немає — вважаємо активним, якщо dateEvent уже настав.
-    Записи без dateEvent відкидаємо.
+    True, якщо зараз (now) у проміжку [dateEvent, datePlanIn] за київським
+    wall-clock API (як у outages_monitor).
+    Якщо datePlanIn немає — активний після старту. Без dateEvent — ні.
     """
     if now is None:
         now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=KYIV)
+    now_utc = now.astimezone(timezone.utc)
 
-    def _parse(s):
-        if not s:
-            return None
-        try:
-            return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            return None
-
-    start = _parse(doc.get("dateEvent"))
-    end = _parse(doc.get("datePlanIn"))
+    start = _parse_api_dt(doc.get("dateEvent"))
+    end = _parse_api_dt(doc.get("datePlanIn"))
 
     if start is None:
         return False
-    if start > now:
+    if _kyiv_wall(start).astimezone(timezone.utc) > now_utc:
         return False
     if end is None:
         return True
-    return now <= end
+    return _kyiv_wall(end).astimezone(timezone.utc) >= now_utc
 
 
 # Ремонти (режим «Ремонти» на мапі): активні зараз відключення, які НЕ є
 # аваріями (ГАВ/СГАВ) і НЕ є ГПВ — тобто планові/ремонтні.
-# Збираються тим самим проходом по /pw_accidents; логіка аварій/алертів не змінена.
+# Джерела: /pw_accidents (не-аварії) + /pw_accident_planeds.
+# Логіка аварій/алертів бота не змінена — planeds лише для блоку repairs на мапі.
 _REPAIRS: List[dict] = []
 # city id → кількість вулиць (кеш з /pw_streets; None — ще не завантажено)
 _PER_CITY_STREETS: Dict[int, int] | None = None
@@ -1691,18 +1708,118 @@ def is_repair(doc: dict) -> bool:
         sub = 0
     if sub == 2:
         return False  # ГПВ
+    # planeds майже завжди typeOff=3 і без sub — це ремонт
+    src = (doc.get("_source") or doc.get("source") or "").lower()
+    if src in ("planeds", "pw_accident_planeds", "planned"):
+        return True
     return not is_real_accident(doc)
 
 
+def _repair_dedup_key(doc: dict) -> str:
+    """Унікальність для мапи: місто + вулиця + день + інтервал."""
+    city = doc.get("city") or {}
+    street = doc.get("street") or {}
+    cid = city.get("id") if isinstance(city, dict) else ""
+    sid = street.get("id") if isinstance(street, dict) else ""
+    de = str(doc.get("dateEvent") or "")[:16]
+    dp = str(doc.get("datePlanIn") or "")[:16]
+    bld = str(doc.get("buildingNames") or "")[:80]
+    return f"{cid}|{sid}|{de}|{dp}|{bld}"
+
+
 def _collect_repairs(records: List[dict], now: datetime) -> None:
-    """Запам'ятовує активні ремонти з тих самих записів API."""
+    """Запам'ятовує активні ремонти (заміна, не append)."""
     global _REPAIRS
     try:
         _REPAIRS = [x for x in records if is_repair(x) and is_currently_active(x, now)]
-        log_to_buffer(f"Ремонти (активні, не аварії/ГПВ): {len(_REPAIRS)}")
+        log_to_buffer(f"Ремонти з accidents (активні, не аварії/ГПВ): {len(_REPAIRS)}")
     except Exception as e:
         _REPAIRS = []
         log_to_buffer(f"⚠️ Збір ремонтів не вдався: {e}")
+
+
+def _merge_repairs(extra: List[dict], now: datetime) -> None:
+    """Додає активні ремонти з planeds (або іншого джерела) без дублів."""
+    global _REPAIRS
+    try:
+        seen = {_repair_dedup_key(x) for x in _REPAIRS}
+        added = 0
+        for x in extra:
+            if not (is_repair(x) and is_currently_active(x, now)):
+                continue
+            k = _repair_dedup_key(x)
+            if k in seen:
+                continue
+            seen.add(k)
+            _REPAIRS.append(x)
+            added += 1
+        log_to_buffer(
+            f"Ремонти +planeds: +{added} (усього активних для мапи: {len(_REPAIRS)})"
+        )
+    except Exception as e:
+        log_to_buffer(f"⚠️ Merge planeds repairs не вдався: {e}")
+
+
+def fetch_all_planeds() -> List[dict]:
+    """
+    Усі записи /pw_accident_planeds (планові/ремонтні).
+    Лише для блоку repairs на мапі — бот/аварії їх не бачать.
+    """
+    if not API_BASE:
+        return []
+    headers = {
+        "Accept": "application/ld+json",
+        "User-Agent": "ztoe-accidents-summary/1.4-map-repairs",
+    }
+    items: List[dict] = []
+    with httpx.Client(timeout=60, headers=headers) as client:
+        # 1) спроба одним запитом
+        try:
+            r = client.get(
+                f"{API_BASE}/pw_accident_planeds",
+                params={"pagination": "false"},
+            )
+            r.raise_for_status()
+            data = r.json()
+            if isinstance(data, list):
+                items = data
+            else:
+                batch = list(data.get("hydra:member") or [])
+                view = data.get("hydra:view") or {}
+                # повна вибірка лише якщо немає наступної сторінки
+                if batch and not view.get("hydra:next"):
+                    items = batch
+                else:
+                    items = []  # різана відповідь → підемо сторінками
+        except Exception as e:
+            log_to_buffer(f"⚠️ planeds pagination=false failed: {e} — сторінки")
+            items = []
+
+        # 2) пагінація, якщо одним запитом не вийшло / відповідь урізана
+        if not items:
+            page = 1
+            while page <= 200:
+                r = client.get(
+                    f"{API_BASE}/pw_accident_planeds",
+                    params={"page": page, "itemsPerPage": 100},
+                )
+                r.raise_for_status()
+                data = r.json()
+                if isinstance(data, list):
+                    items.extend(data)
+                    break
+                batch = data.get("hydra:member") or []
+                items.extend(batch)
+                if not (data.get("hydra:view") or {}).get("hydra:next") or not batch:
+                    break
+                page += 1
+            log_to_buffer(f"API planeds: по сторінках → {len(items)} (сторінок: {page})")
+        else:
+            log_to_buffer(f"API planeds: {len(items)} записів (pagination=false)")
+
+    for p in items:
+        p["_source"] = "planeds"
+    return items
 
 
 def _note_city_rems(accidents: List[dict]) -> None:
@@ -2433,6 +2550,13 @@ def main() -> int:
         log_to_buffer(f"❌ Fetch failed: {e}")
         send_log_to_channel("📊 ЛОГ · АВАРІЇ ЖОЕ (помилка)", message_thread_id=154)
         return 1
+
+    # Ремонти для мапи: /pw_accident_planeds (бот/канал як і раніше — лише аварії).
+    try:
+        planeds = fetch_all_planeds()
+        _merge_repairs(planeds, datetime.now(timezone.utc))
+    except Exception as e:
+        log_to_buffer(f"⚠️ planeds для мапи: {e}")
 
     as_of = datetime.now(KYIV)
     prev = load_latest_summary()
