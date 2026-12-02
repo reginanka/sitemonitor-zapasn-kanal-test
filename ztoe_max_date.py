@@ -17,7 +17,7 @@ Env:
   OTG_NAME
   ZTOE_BOT_TOKEN або TELEGRAM_BOT_TOKEN
   TELEGRAM_LOG_CHANNEL_ID
-  TELEGRAM_LOG_THREAD_ID  (необовʼязково; якщо не задано — без теми)
+  Гілка лог-групи зашита: 25858
 """
 
 from __future__ import annotations
@@ -40,10 +40,11 @@ except Exception:
 
 
 _log_lines: list[str] = []
+THREAD_ID = 25858
 
 
-def log_to_buffer(msg: str) -> None:
-    print(msg)
+def note(msg: str) -> None:
+    """Лише для fallback у Telegram. У stdout GitHub Actions не пишемо."""
     _log_lines.append(msg)
 
 
@@ -80,7 +81,7 @@ def fetch_collection(client: httpx.Client, path: str, params: Optional[Dict[str,
         if batch or data.get("hydra:totalItems") == 0:
             return batch
     except Exception as e:
-        log_to_buffer(f"⚠️ {path} pagination=false failed: {e} — сторінки")
+        note(f"pagination fallback: {path}")
 
     items: List[dict] = []
     page = 1
@@ -114,7 +115,6 @@ def resolve_city_id(client: httpx.Client, name: str) -> Tuple[int, str]:
     c = exact[0]
     cid = int(c["id"])
     cname = (c.get("name") or name).strip()
-    log_to_buffer(f"Місто: «{cname}» → city.id={cid}")
     return cid, cname
 
 
@@ -132,9 +132,7 @@ def resolve_otg_id(client: httpx.Client, name: str) -> Tuple[int, str]:
     rem_like = [o for o in candidates if "рем" in (o.get("name") or "").casefold()]
     chosen = (rem_like or candidates)[0]
     oid = int(chosen["id"])
-    oname = (chosen.get("name") or name).strip()
-    log_to_buffer(f"РЕМ: «{oname}» → otg.id={oid}")
-    return oid, oname
+    return oid, (chosen.get("name") or name).strip()
 
 
 # (day_key YYYY-MM-DD local, start local, end local) -> set of settlement names
@@ -156,59 +154,22 @@ def group_periods(items: List[dict]) -> Dict[PeriodKey, set]:
     return grouped
 
 
-def farthest_label(grouped: Dict[PeriodKey, set]) -> Optional[str]:
-    if not grouped:
-        return None
-    key = max(grouped.keys())  # YYYY-MM-DD + times sort correctly
-    day, start, end = key
-    d = datetime.strptime(day, "%Y-%m-%d")
-    return f"{d.strftime('%d.%m.%Y')} · {start}–{end}"
-
-
 def esc(s: str) -> str:
     return html.escape(s, quote=True)
 
 
-def table_html(title: str, grouped: Dict[PeriodKey, set], show_settlements: bool) -> str:
+def lines_html(title: str, grouped: Dict[PeriodKey, set]) -> str:
+    """Період і н.п. в один рядок, від найближчої дати до найдальшої."""
     parts = [f"<h2>{esc(title)}</h2>"]
     if not grouped:
         parts.append("<p>Планових робіт немає.</p>")
         return "".join(parts)
-
-    if show_settlements:
-        parts.append(
-            "<table><thead><tr>"
-            "<th>День</th><th>Період</th><th>Н.п.</th><th>Населені пункти</th>"
-            "</tr></thead><tbody>"
-        )
-    else:
-        parts.append(
-            "<table><thead><tr>"
-            "<th>День</th><th>Період</th>"
-            "</tr></thead><tbody>"
-        )
-
-    for (day, start, end) in sorted(grouped.keys()):
+    for day, start, end in sorted(grouped.keys()):
         d = datetime.strptime(day, "%Y-%m-%d").strftime("%d.%m.%Y")
-        period = f"{start}–{end}"
-        if show_settlements:
-            names = sorted(grouped[(day, start, end)], key=lambda x: x.casefold())
-            parts.append(
-                "<tr>"
-                f"<td>{esc(d)}</td>"
-                f"<td>{esc(period)}</td>"
-                f"<td>{len(names)}</td>"
-                f"<td>{esc(', '.join(names))}</td>"
-                "</tr>"
-            )
-        else:
-            parts.append(
-                "<tr>"
-                f"<td>{esc(d)}</td>"
-                f"<td>{esc(period)}</td>"
-                "</tr>"
-            )
-    parts.append("</tbody></table>")
+        names = sorted(grouped[(day, start, end)], key=lambda x: x.casefold())
+        parts.append(
+            f"<p><b>{esc(d)} {esc(start)}–{esc(end)}</b> — {esc(', '.join(names))}</p>"
+        )
     return "".join(parts)
 
 
@@ -219,102 +180,102 @@ def build_rich_html(
     otg_grouped: Dict[PeriodKey, set],
     as_of: datetime,
 ) -> str:
-    far_city = farthest_label(city_grouped)
-    far_otg = farthest_label(otg_grouped)
-    # найдальший з двох меж
-    candidates = []
-    if city_grouped:
-        candidates.append((max(city_grouped.keys()), f"м. {city_label}", far_city))
-    if otg_grouped:
-        candidates.append((max(otg_grouped.keys()), otg_label, far_otg))
-
-    if candidates:
-        _, scope, label = max(candidates, key=lambda x: x[0])
-        head = f"{label}"
-        sub = f"Найдальший період · {scope}"
-    else:
-        head = "Планових робіт немає"
-        sub = ""
-
     checked = as_of.strftime("%H:%M %d.%m.%Y")
-    html_parts = [
-        f"<h1>{esc(head)}</h1>",
-        f"<p><b>{esc(sub)}</b></p>" if sub else "",
-        f"<p>Звірка: {esc(checked)} · лише планові (/pw_accident_planeds)</p>",
-        table_html(f"м. {city_label}", city_grouped, show_settlements=False),
-        table_html(otg_label, otg_grouped, show_settlements=True),
-    ]
-    return "".join(html_parts)
+    return "".join(
+        [
+            "<h1>Планові роботи</h1>",
+            f"<p>Звірка: {esc(checked)}</p>",
+            lines_html(f"м. {city_label}", city_grouped),
+            lines_html(otg_label, otg_grouped),
+        ]
+    )
 
 
-def send_rich(token: str, chat_id: str, rich_html: str, thread_id: Optional[int]) -> None:
-    url = f"https://api.telegram.org/bot{token}/sendRichMessage"
-    payload: Dict[str, Any] = {
+def _in_thread(result: dict) -> bool:
+    if not isinstance(result, dict):
+        return False
+    if result.get("message_thread_id") == THREAD_ID:
+        return True
+    return bool(result.get("is_topic_message")) and result.get("message_thread_id") == THREAD_ID
+
+
+def send_rich(token: str, chat_id: str, rich_html: str) -> None:
+    """
+    Гілка 25858. reply на корінь теми — інакше частина клієнтів API
+    кладе sendRichMessage в General і все одно відповідає ok.
+    """
+    base = {
         "chat_id": chat_id,
-        "rich_message": {"html": rich_html},
-        "disable_notification": False,
+        "message_thread_id": THREAD_ID,
+        "reply_parameters": {
+            "message_id": THREAD_ID,
+            "allow_sending_without_reply": False,
+        },
     }
-    if thread_id is not None:
-        payload["message_thread_id"] = thread_id
-
-    r = httpx.post(url, json=payload, timeout=30)
-    if r.status_code == 200 and (r.json() or {}).get("ok"):
-        log_to_buffer(f"✓ sendRichMessage → {chat_id}" + (f" thread {thread_id}" if thread_id else ""))
+    url = f"https://api.telegram.org/bot{token}/sendRichMessage"
+    r = httpx.post(
+        url,
+        json={**base, "rich_message": {"html": rich_html}},
+        timeout=30,
+    )
+    body: Dict[str, Any] = {}
+    try:
+        body = r.json()
+    except Exception:
+        body = {}
+    if r.status_code == 200 and body.get("ok") and _in_thread(body.get("result") or {}):
+        print("ok")
         return
 
-    body = (r.text or "")[:400]
-    log_to_buffer(f"❌ sendRichMessage HTTP {r.status_code}: {body}")
+    # Якщо rich проігнорував тему — прибираємо його, щоб не лишався в General.
+    stray_id = ((body.get("result") or {}).get("message_id")) if body.get("ok") else None
+    if stray_id and not _in_thread(body.get("result") or {}):
+        httpx.post(
+            f"https://api.telegram.org/bot{token}/deleteMessage",
+            json={"chat_id": chat_id, "message_id": stray_id},
+            timeout=15,
+        )
 
-    # тема не існує / не форум — повтор без thread
-    if thread_id is not None and r.status_code == 400:
-        payload.pop("message_thread_id", None)
-        r2 = httpx.post(url, json=payload, timeout=30)
-        if r2.status_code == 200 and (r2.json() or {}).get("ok"):
-            log_to_buffer(f"✓ sendRichMessage без теми → {chat_id}")
-            return
-        log_to_buffer(f"❌ retry HTTP {r2.status_code}: {(r2.text or '')[:400]}")
-
-    # fallback: звичайне повідомлення, якщо клієнт/бот ще без Rich
-    plain = "\n".join(_log_lines)[-3500:]
+    plain = rich_html
+    for tag in ("</p>", "</h1>", "</h2>"):
+        plain = plain.replace(tag, "\n")
+    plain = (
+        plain.replace("<p>", "")
+        .replace("<h1>", "")
+        .replace("<h2>", "")
+        .replace("<b>", "")
+        .replace("</b>", "")
+    )
     fb = httpx.post(
         f"https://api.telegram.org/bot{token}/sendMessage",
-        json={
-            "chat_id": chat_id,
-            "text": plain[:4000],
-            **({"message_thread_id": thread_id} if thread_id is not None else {}),
-        },
+        json={**base, "text": plain[:4000]},
         timeout=20,
     )
-    if fb.status_code != 200 and thread_id is not None:
-        fb = httpx.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": plain[:4000]},
-            timeout=20,
-        )
-    if fb.status_code == 200:
-        log_to_buffer("✓ fallback sendMessage")
-    else:
-        log_to_buffer(f"❌ fallback HTTP {fb.status_code}: {(fb.text or '')[:300]}")
-        raise SystemExit(1)
+    try:
+        fb_body = fb.json()
+    except Exception:
+        fb_body = {}
+    if fb.status_code == 200 and fb_body.get("ok") and _in_thread(fb_body.get("result") or {}):
+        print("ok")
+        return
+    print("send failed")
+    raise SystemExit(1)
 
 
 def main() -> int:
     as_of = datetime.now(KYIV)
-    log_to_buffer(f"=== planned periods start {as_of.isoformat()} ===")
 
-    if not API_BASE:
-        log_to_buffer("❌ Немає ZTOE_API_BASE")
-        return 1
-    if not CITY_NAME or not OTG_NAME:
-        log_to_buffer("❌ Потрібні CITY_NAME і OTG_NAME")
+    if not API_BASE or not CITY_NAME or not OTG_NAME:
+        print("missing env")
         return 1
 
     token = os.getenv("ZTOE_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or ""
     chat_id = os.getenv("TELEGRAM_LOG_CHANNEL_ID") or ""
-    thread_raw = (os.getenv("TELEGRAM_LOG_THREAD_ID") or "").strip()
-    thread_id: Optional[int] = int(thread_raw) if thread_raw.isdigit() else None
+    if not token or not chat_id:
+        print("missing env")
+        return 1
 
-    headers = {"Accept": "application/ld+json", "User-Agent": "ztoe-planned-periods/1.2"}
+    headers = {"Accept": "application/ld+json", "User-Agent": "ztoe-planned-periods/1.3"}
 
     try:
         with httpx.Client(timeout=120, headers=headers) as client:
@@ -323,47 +284,27 @@ def main() -> int:
 
             city_items = fetch_collection(client, "/pw_accident_planeds", {"city.id": city_id})
             otg_items = fetch_collection(client, "/pw_accident_planeds", {"otg.id": otg_id})
-            log_to_buffer(f"Планових: місто {len(city_items)}, РЕМ {len(otg_items)}")
 
             city_g = group_periods(city_items)
             otg_g = group_periods(otg_items)
-            log_to_buffer(f"Періодів: місто {len(city_g)}, РЕМ {len(otg_g)}")
-            log_to_buffer(f"Найдальший місто: {farthest_label(city_g) or '—'}")
-            log_to_buffer(f"Найдальший РЕМ: {farthest_label(otg_g) or '—'}")
 
-            # текстовий перелік у лог Actions
-            for label, grouped in ((f"м. {city_label}", city_g), (otg_label, otg_g)):
-                log_to_buffer(f"--- {label} ---")
-                if not grouped:
-                    log_to_buffer("  немає")
-                    continue
-                for key in sorted(grouped):
-                    day, start, end = key
-                    d = datetime.strptime(day, "%Y-%m-%d").strftime("%d.%m.%Y")
-                    names = sorted(grouped[key], key=lambda x: x.casefold())
-                    log_to_buffer(f"  {d} {start}–{end} · {len(names)}: {', '.join(names)}")
-
+            note(f"Планових: місто {len(city_items)}, РЕМ {len(otg_items)}")
             rich = build_rich_html(city_label, city_g, otg_label, otg_g, as_of)
-    except SystemExit as e:
-        log_to_buffer(f"❌ {e}")
+    except SystemExit:
+        print("failed")
         return 1
-    except Exception as e:
-        log_to_buffer(f"❌ fetch failed: {e}")
-        return 1
-
-    if not token or not chat_id:
-        log_to_buffer("⚠️ Немає токена або TELEGRAM_LOG_CHANNEL_ID — у канал не піде")
+    except Exception:
+        print("failed")
         return 1
 
     try:
-        send_rich(token, chat_id, rich, thread_id)
+        send_rich(token, chat_id, rich)
     except SystemExit:
         return 1
-    except Exception as e:
-        log_to_buffer(f"❌ send failed: {e}")
+    except Exception:
+        print("send failed")
         return 1
 
-    log_to_buffer("=== done ===")
     return 0
 
 
