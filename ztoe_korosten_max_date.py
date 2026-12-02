@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
 """
-Найдальша дата робіт ЖОЕ для двох меж:
-  • місто (CITY_NAME) — по city.id
-  • РЕМ (OTG_NAME) — по otg.id
+Планові роботи ЖОЕ → лог-канал (sendRichMessage).
 
-Тягне /pw_accidents + /pw_accident_planeds (фільтр на API).
-Бере max(dateEvent, datePlanIn) окремо по кожній межі.
-Шле звіт у TELEGRAM_LOG_CHANNEL_ID (thread 154).
-Без Mongo, без каналу сповіщень.
+Дві межі з env:
+  CITY_NAME  — місто (city.id шукається в /pw_cities)
+  OTG_NAME   — РЕМ (otg.id шукається в /pw_otgs)
+
+Джерело: /pw_accident_planeds.
+
+Тіло повідомлення: найдальший майбутній день + період (dateEvent–datePlanIn, Київ).
+Далі перелік: усі дні, періоди і населені пункти — нативною таблицею sendRichMessage.
 
 Env:
-  ZTOE_API_BASE          — обовʼязково
-  CITY_NAME              — назва міста (secret)
-  OTG_NAME               — назва РЕМ, можна без «РЕМ» (secret)
-  ZTOE_BOT_TOKEN / TELEGRAM_BOT_TOKEN
+  ZTOE_API_BASE
+  CITY_NAME
+  OTG_NAME
+  ZTOE_BOT_TOKEN або TELEGRAM_BOT_TOKEN
   TELEGRAM_LOG_CHANNEL_ID
+  TELEGRAM_LOG_THREAD_ID  (необовʼязково; якщо не задано — без теми)
 """
 
 from __future__ import annotations
 
-import logging
+import html
 import os
 import sys
+from collections import defaultdict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,133 +39,39 @@ except Exception:
     KYIV = pytz.timezone("Europe/Kyiv")
 
 
-# --- logging buffer (сумісно з log_utils + fallback) ---
 _log_lines: list[str] = []
-
-try:
-    from log_utils import log_to_buffer as _lu_log, send_log_to_channel as _lu_send
-    _HAS_LOG_UTILS = True
-except Exception:
-    _HAS_LOG_UTILS = False
-
-    def _lu_log(msg: str) -> None:
-        pass
-
-    def _lu_send(title: str = "", message_thread_id=None) -> None:
-        pass
 
 
 def log_to_buffer(msg: str) -> None:
-    """Пише в консоль + буфер + log_utils (якщо є)."""
     print(msg)
     _log_lines.append(msg)
-    try:
-        _lu_log(msg)
-    except Exception:
-        pass
 
-
-def send_log_to_channel(
-    title: str = "📋 ЛОГ · НАЙДАЛЬША ДАТА",
-    message_thread_id: int | None = 154,
-) -> None:
-    """
-    Шле лог у TELEGRAM_LOG_CHANNEL_ID.
-    1) пробує log_utils
-    2) fallback на httpx
-    """
-    try:
-        if _HAS_LOG_UTILS:
-            _lu_send(title, message_thread_id=message_thread_id)
-    except Exception as e:
-        print(f"log_utils send failed: {e}")
-
-    token = os.getenv("ZTOE_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or ""
-    chat_id = os.getenv("TELEGRAM_LOG_CHANNEL_ID") or ""
-    if not token or not chat_id or not _log_lines:
-        if not chat_id:
-            print("⚠️ TELEGRAM_LOG_CHANNEL_ID не задано — лог у канал не піде")
-        elif not token:
-            print("⚠️ ZTOE_BOT_TOKEN / TELEGRAM_BOT_TOKEN не задано — лог у канал не піде")
-        return
-
-    try:
-        body = "\n".join(_log_lines)
-        text_msg = f"{title}\n\n<pre>{body}</pre>"
-        if len(text_msg) > 4000:
-            text_msg = text_msg[:3900] + "\n…</pre>"
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        data = {
-            "chat_id": chat_id,
-            "text": text_msg,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": "true",
-        }
-        if message_thread_id is not None:
-            data["message_thread_id"] = message_thread_id
-        r = httpx.post(url, data=data, timeout=15)
-        if r.status_code == 200:
-            print(f"✓ Лог відправлено в {chat_id}")
-        else:
-            print(f"❌ Лог Telegram HTTP {r.status_code}: {r.text[:300]}")
-    except Exception as e:
-        print(f"❌ Лог fallback failed: {e}")
-
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-log = logging.getLogger("ztoe_max_date")
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 API_BASE = (os.getenv("ZTOE_API_BASE") or "").rstrip("/")
 CITY_NAME = (os.getenv("CITY_NAME") or "").strip()
-OTG_NAME = (os.getenv("OTG_NAME") or "").strip()  # «Коростенський» або «Коростенський РЕМ»
-
-ENDPOINTS = (
-    "/pw_accidents",
-    "/pw_accident_planeds",
-)
+OTG_NAME = (os.getenv("OTG_NAME") or "").strip()
 
 
 def parse_dt(value: Any) -> Optional[datetime]:
     if not value or not isinstance(value, str):
         return None
     try:
-        s = value.replace("Z", "+00:00")
-        return datetime.fromisoformat(s)
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
     except (TypeError, ValueError):
         return None
 
 
-def max_dates_in_items(items: List[dict]) -> Tuple[Optional[datetime], Optional[datetime], int]:
-    max_event: Optional[datetime] = None
-    max_plan: Optional[datetime] = None
-    for a in items:
-        de = parse_dt(a.get("dateEvent") or a.get("date_event"))
-        dp = parse_dt(a.get("datePlanIn") or a.get("date_plan_in"))
-        if de and (max_event is None or de > max_event):
-            max_event = de
-        if dp and (max_plan is None or dp > max_plan):
-            max_plan = dp
-    return max_event, max_plan, len(items)
-
-
-def overall_max(*dts: Optional[datetime]) -> Optional[datetime]:
-    valid = [d for d in dts if d is not None]
-    return max(valid) if valid else None
+def to_kyiv(dt: datetime) -> datetime:
+    try:
+        return dt.astimezone(KYIV)
+    except Exception:
+        return dt
 
 
 def fetch_collection(client: httpx.Client, path: str, params: Optional[Dict[str, Any]] = None) -> List[dict]:
-    """Тягне hydra-колекцію: спочатку pagination=false, інакше по сторінках."""
     params = dict(params or {})
     try:
-        r = client.get(
-            f"{API_BASE}{path}",
-            params={**params, "pagination": "false"},
-        )
+        r = client.get(f"{API_BASE}{path}", params={**params, "pagination": "false"})
         r.raise_for_status()
         data = r.json()
         if isinstance(data, list):
@@ -170,7 +80,7 @@ def fetch_collection(client: httpx.Client, path: str, params: Optional[Dict[str,
         if batch or data.get("hydra:totalItems") == 0:
             return batch
     except Exception as e:
-        log_to_buffer(f"  ⚠️ {path} pagination=false failed: {e} — сторінки")
+        log_to_buffer(f"⚠️ {path} pagination=false failed: {e} — сторінки")
 
     items: List[dict] = []
     page = 1
@@ -193,7 +103,6 @@ def fetch_collection(client: httpx.Client, path: str, params: Optional[Dict[str,
 
 
 def resolve_city_id(client: httpx.Client, name: str) -> Tuple[int, str]:
-    """Шукає місто за точною назвою в /pw_cities. Повертає (id, canonical_name)."""
     cities = fetch_collection(client, "/pw_cities")
     name_l = name.casefold()
     exact = [c for c in cities if (c.get("name") or "").casefold() == name_l]
@@ -201,8 +110,7 @@ def resolve_city_id(client: httpx.Client, name: str) -> Tuple[int, str]:
         exact = [c for c in cities if name_l in (c.get("name") or "").casefold()]
     if not exact:
         raise SystemExit(f"Місто «{name}» не знайдено в /pw_cities")
-    if len(exact) > 1:
-        exact.sort(key=lambda c: (0 if (c.get("name") or "").casefold() == name_l else 1, len(c.get("name") or "")))
+    exact.sort(key=lambda c: (0 if (c.get("name") or "").casefold() == name_l else 1, len(c.get("name") or "")))
     c = exact[0]
     cid = int(c["id"])
     cname = (c.get("name") or name).strip()
@@ -211,7 +119,6 @@ def resolve_city_id(client: httpx.Client, name: str) -> Tuple[int, str]:
 
 
 def resolve_otg_id(client: httpx.Client, name: str) -> Tuple[int, str]:
-    """Шукає РЕМ у /pw_otgs. name може бути «Коростенський» або «Коростенський РЕМ»."""
     otgs = fetch_collection(client, "/pw_otgs")
     needle = name.casefold().replace("рем", "").strip()
     candidates = []
@@ -230,115 +137,232 @@ def resolve_otg_id(client: httpx.Client, name: str) -> Tuple[int, str]:
     return oid, oname
 
 
-def collect_for_scope(
-    client: httpx.Client,
-    label: str,
-    filter_params: Dict[str, Any],
-) -> Dict[str, Any]:
-    all_items: List[dict] = []
-    per_ep: Dict[str, int] = {}
-
-    for path in ENDPOINTS:
-        items = fetch_collection(client, path, filter_params)
-        per_ep[path] = len(items)
-        all_items.extend(items)
-        log_to_buffer(f"  {path}: {len(items)} записів")
-
-    max_event, max_plan, total = max_dates_in_items(all_items)
-    farthest = overall_max(max_event, max_plan)
-
-    return {
-        "label": label,
-        "total": total,
-        "per_ep": per_ep,
-        "max_event": max_event,
-        "max_plan": max_plan,
-        "farthest": farthest,
-    }
+# (day_key YYYY-MM-DD local, start local, end local) -> set of settlement names
+PeriodKey = Tuple[str, str, str]
 
 
-def fmt_dt(dt: Optional[datetime]) -> str:
-    if dt is None:
-        return "—"
-    try:
-        local = dt.astimezone(KYIV)
-    except Exception:
-        local = dt
-    return local.strftime("%d.%m.%Y %H:%M")
+def group_periods(items: List[dict]) -> Dict[PeriodKey, set]:
+    grouped: Dict[PeriodKey, set] = defaultdict(set)
+    for a in items:
+        de = parse_dt(a.get("dateEvent") or a.get("date_event"))
+        dp = parse_dt(a.get("datePlanIn") or a.get("date_plan_in"))
+        if not de and not dp:
+            continue
+        start = to_kyiv(de or dp)
+        end = to_kyiv(dp or de)
+        day = start.strftime("%Y-%m-%d")
+        city = ((a.get("city") or {}).get("name") or "?").strip()
+        grouped[(day, start.strftime("%H:%M"), end.strftime("%H:%M"))].add(city)
+    return grouped
 
 
-def format_report(scopes: List[Dict[str, Any]], as_of: datetime) -> str:
-    time_str = as_of.strftime("%H:%M %d.%m.%Y")
-    lines = [
-        "Найдальша дата робіт ЖОЕ",
-        f"Час звірки: {time_str}",
-        "",
+def farthest_label(grouped: Dict[PeriodKey, set]) -> Optional[str]:
+    if not grouped:
+        return None
+    key = max(grouped.keys())  # YYYY-MM-DD + times sort correctly
+    day, start, end = key
+    d = datetime.strptime(day, "%Y-%m-%d")
+    return f"{d.strftime('%d.%m.%Y')} · {start}–{end}"
+
+
+def esc(s: str) -> str:
+    return html.escape(s, quote=True)
+
+
+def table_html(title: str, grouped: Dict[PeriodKey, set], show_settlements: bool) -> str:
+    parts = [f"<h2>{esc(title)}</h2>"]
+    if not grouped:
+        parts.append("<p>Планових робіт немає.</p>")
+        return "".join(parts)
+
+    if show_settlements:
+        parts.append(
+            "<table><thead><tr>"
+            "<th>День</th><th>Період</th><th>Н.п.</th><th>Населені пункти</th>"
+            "</tr></thead><tbody>"
+        )
+    else:
+        parts.append(
+            "<table><thead><tr>"
+            "<th>День</th><th>Період</th>"
+            "</tr></thead><tbody>"
+        )
+
+    for (day, start, end) in sorted(grouped.keys()):
+        d = datetime.strptime(day, "%Y-%m-%d").strftime("%d.%m.%Y")
+        period = f"{start}–{end}"
+        if show_settlements:
+            names = sorted(grouped[(day, start, end)], key=lambda x: x.casefold())
+            parts.append(
+                "<tr>"
+                f"<td>{esc(d)}</td>"
+                f"<td>{esc(period)}</td>"
+                f"<td>{len(names)}</td>"
+                f"<td>{esc(', '.join(names))}</td>"
+                "</tr>"
+            )
+        else:
+            parts.append(
+                "<tr>"
+                f"<td>{esc(d)}</td>"
+                f"<td>{esc(period)}</td>"
+                "</tr>"
+            )
+    parts.append("</tbody></table>")
+    return "".join(parts)
+
+
+def build_rich_html(
+    city_label: str,
+    city_grouped: Dict[PeriodKey, set],
+    otg_label: str,
+    otg_grouped: Dict[PeriodKey, set],
+    as_of: datetime,
+) -> str:
+    far_city = farthest_label(city_grouped)
+    far_otg = farthest_label(otg_grouped)
+    # найдальший з двох меж
+    candidates = []
+    if city_grouped:
+        candidates.append((max(city_grouped.keys()), f"м. {city_label}", far_city))
+    if otg_grouped:
+        candidates.append((max(otg_grouped.keys()), otg_label, far_otg))
+
+    if candidates:
+        _, scope, label = max(candidates, key=lambda x: x[0])
+        head = f"{label}"
+        sub = f"Найдальший період · {scope}"
+    else:
+        head = "Планових робіт немає"
+        sub = ""
+
+    checked = as_of.strftime("%H:%M %d.%m.%Y")
+    html_parts = [
+        f"<h1>{esc(head)}</h1>",
+        f"<p><b>{esc(sub)}</b></p>" if sub else "",
+        f"<p>Звірка: {esc(checked)} · лише планові (/pw_accident_planeds)</p>",
+        table_html(f"м. {city_label}", city_grouped, show_settlements=False),
+        table_html(otg_label, otg_grouped, show_settlements=True),
     ]
-    for s in scopes:
-        lines.append(f"▸ {s['label']}")
-        lines.append(f"  Записів (аварії+плани): {s['total']}")
-        for path, n in (s.get("per_ep") or {}).items():
-            short = path.rstrip("/").split("/")[-1]
-            lines.append(f"    · {short}: {n}")
-        lines.append(f"  max dateEvent:  {fmt_dt(s['max_event'])}")
-        lines.append(f"  max datePlanIn: {fmt_dt(s['max_plan'])}")
-        lines.append(f"  → НАЙДАЛЬША:    {fmt_dt(s['farthest'])}")
-        lines.append("")
-    return "\n".join(lines).rstrip()
+    return "".join(html_parts)
+
+
+def send_rich(token: str, chat_id: str, rich_html: str, thread_id: Optional[int]) -> None:
+    url = f"https://api.telegram.org/bot{token}/sendRichMessage"
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "rich_message": {"html": rich_html},
+        "disable_notification": False,
+    }
+    if thread_id is not None:
+        payload["message_thread_id"] = thread_id
+
+    r = httpx.post(url, json=payload, timeout=30)
+    if r.status_code == 200 and (r.json() or {}).get("ok"):
+        log_to_buffer(f"✓ sendRichMessage → {chat_id}" + (f" thread {thread_id}" if thread_id else ""))
+        return
+
+    body = (r.text or "")[:400]
+    log_to_buffer(f"❌ sendRichMessage HTTP {r.status_code}: {body}")
+
+    # тема не існує / не форум — повтор без thread
+    if thread_id is not None and r.status_code == 400:
+        payload.pop("message_thread_id", None)
+        r2 = httpx.post(url, json=payload, timeout=30)
+        if r2.status_code == 200 and (r2.json() or {}).get("ok"):
+            log_to_buffer(f"✓ sendRichMessage без теми → {chat_id}")
+            return
+        log_to_buffer(f"❌ retry HTTP {r2.status_code}: {(r2.text or '')[:400]}")
+
+    # fallback: звичайне повідомлення, якщо клієнт/бот ще без Rich
+    plain = "\n".join(_log_lines)[-3500:]
+    fb = httpx.post(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        json={
+            "chat_id": chat_id,
+            "text": plain[:4000],
+            **({"message_thread_id": thread_id} if thread_id is not None else {}),
+        },
+        timeout=20,
+    )
+    if fb.status_code != 200 and thread_id is not None:
+        fb = httpx.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": plain[:4000]},
+            timeout=20,
+        )
+    if fb.status_code == 200:
+        log_to_buffer("✓ fallback sendMessage")
+    else:
+        log_to_buffer(f"❌ fallback HTTP {fb.status_code}: {(fb.text or '')[:300]}")
+        raise SystemExit(1)
 
 
 def main() -> int:
     as_of = datetime.now(KYIV)
-    log_to_buffer(f"=== ztoe_max_date start {as_of.isoformat()} ===")
+    log_to_buffer(f"=== planned periods start {as_of.isoformat()} ===")
 
     if not API_BASE:
         log_to_buffer("❌ Немає ZTOE_API_BASE")
-        send_log_to_channel()
         return 1
-    if not CITY_NAME:
-        log_to_buffer("❌ Немає CITY_NAME")
-        send_log_to_channel()
-        return 1
-    if not OTG_NAME:
-        log_to_buffer("❌ Немає OTG_NAME")
-        send_log_to_channel()
+    if not CITY_NAME or not OTG_NAME:
+        log_to_buffer("❌ Потрібні CITY_NAME і OTG_NAME")
         return 1
 
-    headers = {
-        "Accept": "application/ld+json",
-        "User-Agent": "ztoe-max-date/1.1",
-    }
+    token = os.getenv("ZTOE_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or ""
+    chat_id = os.getenv("TELEGRAM_LOG_CHANNEL_ID") or ""
+    thread_raw = (os.getenv("TELEGRAM_LOG_THREAD_ID") or "").strip()
+    thread_id: Optional[int] = int(thread_raw) if thread_raw.isdigit() else None
 
-    results: List[Dict[str, Any]] = []
+    headers = {"Accept": "application/ld+json", "User-Agent": "ztoe-planned-periods/1.2"}
+
     try:
         with httpx.Client(timeout=120, headers=headers) as client:
             city_id, city_label = resolve_city_id(client, CITY_NAME)
             otg_id, otg_label = resolve_otg_id(client, OTG_NAME)
 
-            scopes_cfg = [
-                (f"м. {city_label} (city.id={city_id})", {"city.id": city_id}),
-                (f"{otg_label} (otg.id={otg_id})", {"otg.id": otg_id}),
-            ]
+            city_items = fetch_collection(client, "/pw_accident_planeds", {"city.id": city_id})
+            otg_items = fetch_collection(client, "/pw_accident_planeds", {"otg.id": otg_id})
+            log_to_buffer(f"Планових: місто {len(city_items)}, РЕМ {len(otg_items)}")
 
-            for label, params in scopes_cfg:
+            city_g = group_periods(city_items)
+            otg_g = group_periods(otg_items)
+            log_to_buffer(f"Періодів: місто {len(city_g)}, РЕМ {len(otg_g)}")
+            log_to_buffer(f"Найдальший місто: {farthest_label(city_g) or '—'}")
+            log_to_buffer(f"Найдальший РЕМ: {farthest_label(otg_g) or '—'}")
+
+            # текстовий перелік у лог Actions
+            for label, grouped in ((f"м. {city_label}", city_g), (otg_label, otg_g)):
                 log_to_buffer(f"--- {label} ---")
-                res = collect_for_scope(client, label, params)
-                results.append(res)
-                log_to_buffer(f"  → farthest = {fmt_dt(res['farthest'])}")
+                if not grouped:
+                    log_to_buffer("  немає")
+                    continue
+                for key in sorted(grouped):
+                    day, start, end = key
+                    d = datetime.strptime(day, "%Y-%m-%d").strftime("%d.%m.%Y")
+                    names = sorted(grouped[key], key=lambda x: x.casefold())
+                    log_to_buffer(f"  {d} {start}–{end} · {len(names)}: {', '.join(names)}")
+
+            rich = build_rich_html(city_label, city_g, otg_label, otg_g, as_of)
     except SystemExit as e:
         log_to_buffer(f"❌ {e}")
-        send_log_to_channel()
         return 1
     except Exception as e:
         log_to_buffer(f"❌ fetch failed: {e}")
-        send_log_to_channel()
         return 1
 
-    msg = format_report(results, as_of)
-    for line in msg.split("\n"):
-        log_to_buffer(line)
+    if not token or not chat_id:
+        log_to_buffer("⚠️ Немає токена або TELEGRAM_LOG_CHANNEL_ID — у канал не піде")
+        return 1
 
-    send_log_to_channel(title=f"📋 ЛОГ · НАЙДАЛЬША ДАТА · {CITY_NAME.upper()}")
+    try:
+        send_rich(token, chat_id, rich, thread_id)
+    except SystemExit:
+        return 1
+    except Exception as e:
+        log_to_buffer(f"❌ send failed: {e}")
+        return 1
+
     log_to_buffer("=== done ===")
     return 0
 
