@@ -1,0 +1,39 @@
+name: ZTOE max date (log)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ztoe-max-date
+  cancel-in-progress: false
+
+jobs:
+  max-date:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      ZTOE_API_BASE: ${{ secrets.ZTOE_API_BASE }}
+      CITY_NAME: ${{ secrets.CITY_NAME }}
+      OTG_NAME: ${{ secrets.OTG_NAME }}
+      ZTOE_BOT_TOKEN: ${{ secrets.ZTOE_BOT_TOKEN }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_LOG_CHANNEL_ID: ${{ secrets.TELEGRAM_LOG_CHANNEL_ID }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "httpx~=0.26.0"
+
+      - name: Run max-date report
+        run: python ztoe_korosten_max_date.py
