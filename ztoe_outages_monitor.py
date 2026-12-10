@@ -706,9 +706,12 @@ def _fmt_range(a: str, b: str) -> str:
 
 
 def _interval_key(fr: str, to: str) -> Tuple[int, int]:
-    a = _parse_hhmm(fr) or -1
-    b = _parse_hhmm(to) or -1
-    if a >= 0 and b >= 0 and b <= a:
+    # 00:00 → 0. `or -1` вважає північ відсутньою і викидає інтервал з 00:00.
+    a = _parse_hhmm(fr)
+    b = _parse_hhmm(to)
+    if a is None or b is None:
+        return (-1, -1)
+    if b <= a:
         b += 24 * 60
     return (a, b)
 
@@ -970,13 +973,11 @@ def _classify_mongo_outage(doc: dict) -> Optional[str]:
 
 
 def _outage_covers_ymd(de: str, dp: str, ymd: str) -> bool:
-    """True, якщо інтервал [de, dp] перетинає календарний день ymd (включно з середніми днями багатоденних)."""
+    """Інтервал перетинає день ymd, включно з середніми днями."""
     if not ymd:
         return False
-    # швидкий шлях: старт або кінець у цей день
     if de.startswith(ymd) or dp.startswith(ymd):
         return True
-    # середній день: _interval_on_day поверне шматок
     return _interval_on_day(de, dp, ymd) is not None
 
 
@@ -995,11 +996,9 @@ def _buckets_for_addr_day(db, addr: dict, ymd: str) -> Dict[str, List[Tuple[str,
     if city:
         q["city_name"] = {"$regex": f"^{city}$", "$options": "i"}
     buckets = {"emergency": [], "repair": [], "other": []}
-    for doc in db["outages"].find(q).limit(400):
+    for doc in db["outages"].find(q).limit(2000):
         de = str(doc.get("dateEvent") or doc.get("date_from") or "")
         dp = str(doc.get("datePlanIn") or doc.get("date_to") or "")
-        # Раніше: лише de/dp.startswith(ymd) — губило середні дні
-        # багатоденних аварій (старт D, кінець D+2 → день D+1 пропускався).
         if not _outage_covers_ymd(de, dp, ymd):
             continue
         ds = (doc.get("street_name") or "").strip().lower()
@@ -1053,9 +1052,6 @@ def format_schedule_block_for_notify(
     other = list(buckets.get("other") or [])
     # Додаємо інтервал САМОЇ події зі сповіщення в правильний бакет
     # (раніше завжди йшло в «Аварія» — через це ремонт показувався як аварія).
-    # Для багатоденних: self_piece ріже [dateEvent, datePlanIn] на шматок
-    # саме цього ymd (00:00–… на наступних днях), щоб дірки в ГПВ
-    # не губились на 2-му/3-му дні.
     de = str(outage.get("dateEvent") or outage.get("date_from") or "")
     dp = str(outage.get("datePlanIn") or outage.get("date_to") or "")
     self_piece = _interval_on_day(de, dp, ymd)
@@ -1078,9 +1074,6 @@ def format_schedule_block_for_notify(
             # Агрегат узяв плановий typeOff, але класифікатор інколи
             # бачить emergency через switchSubReason / сирі поля.
             kind = "repair"
-        # Fallback: якщо класифікатор повернув None (неповні поля в
-        # агрегованому outage), але typeOff=1 і це не ГПВ — це аварія.
-        # Інакше на 2-му дні багатоденної аварії self_piece губився.
         if kind is None and not is_gpv_outage(outage):
             try:
                 t = int(outage.get("typeOff")) if outage.get("typeOff") is not None else -1
