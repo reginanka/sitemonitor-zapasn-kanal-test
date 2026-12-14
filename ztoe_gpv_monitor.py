@@ -74,6 +74,7 @@ NO_GPV_MARKERS = (
 GPV_HORIZON_DAYS = int(os.getenv("GPV_HORIZON_DAYS", "1"))
 GPV_NOTIFIED_TTL_DAYS = max(1, int(os.getenv("GPV_NOTIFIED_TTL_DAYS", "7")))
 GPV_COLLECTION = os.getenv("GPV_NOTIFIED_COLLECTION", "user_gpv_notified")
+GPV_WINDOWS_COLLECTION = os.getenv("GPV_WINDOWS_COLLECTION", "gpv_windows")
 GPV_LOG_THREAD_ID = int(os.getenv("GPV_LOG_THREAD_ID", "155"))
 GPV_LOG_THREAD_ALERT_ID = int(os.getenv("GPV_LOG_THREAD_ALERT_ID", "17725"))
 TG_TEXT_LIMIT = 4096
@@ -808,17 +809,56 @@ def format_decision(d: Decision) -> str:
     ])
 
     spike = [(w[1], w[2]) for w in d.windows]
-    combined = merge_slots(list(d.slots) + list(d.emergency) + list(d.repair) + list(d.other) + spike)
-    quote = [f"{h(_fmt_ranges(combined))} ({h(_fmt_duration(combined))})", "⬇️⬇️⬇️", "Деталі:"]
-    if d.slots:
-        quote.append(f"⏰ Погодинні: {h(_fmt_ranges(d.slots))} ({h(_fmt_duration(d.slots))})")
-    if d.emergency:
-        quote.append(f"⚠️ Аварійні: {h(_fmt_ranges(d.emergency))} ({h(_fmt_duration(d.emergency))})")
-    if d.repair:
-        quote.append(f"🔧 Ремонтні: {h(_fmt_ranges(d.repair))} ({h(_fmt_duration(d.repair))})")
-    if d.other:
-        quote.append(f"⚙️ Інші: {h(_fmt_ranges(d.other))} ({h(_fmt_duration(d.other))})")
-    quote.append(f"🔌 Стрибки напруги: {h(hours)} ({h(_fmt_duration(spike))})")
+    # Як у ztoe_outages_monitor: погодинні з’їдають нижчі категорії,
+    # у деталях лишається лише неперекритий хвіст. Сума годин сходиться.
+    hourly = list(d.slots)
+    emerg = subtract_slots(d.emergency, hourly)
+    repair = subtract_slots(d.repair, list(hourly) + emerg)
+    other = subtract_slots(d.other, list(hourly) + emerg + repair)
+    spikes = subtract_slots(spike, list(hourly) + emerg + repair + other)
+    combined = merge_slots(list(hourly) + emerg + repair + other + spikes)
+
+    def _line(prefix: str, slots: Sequence[Slot]) -> str:
+        return (
+            f"{prefix}: <u>{h(_fmt_ranges(slots))}</u> "
+            f"({h(_fmt_duration(slots))})"
+        )
+
+    ranges_u = f"<u>{h(_fmt_ranges(combined))}</u>"
+    dur = h(_fmt_duration(combined))
+    if hourly:
+        summary = f"<b>🪫 Світла не буде ({dur}):</b> {ranges_u}"
+    else:
+        tags = []
+        if emerg:
+            tags.append("⚠️Аварія")
+        if repair:
+            tags.append("🛠Ремонт")
+        if other:
+            tags.append("⚪Інше")
+        if spikes:
+            tags.append("🔌Стрибки")
+        tag_s = f" ({tags[0]})" if len(tags) == 1 else (f" ({', '.join(tags)})" if tags else "")
+        summary = f"{ranges_u} ({dur}){tag_s}"
+
+    quote = [summary, "⬇️⬇️⬇️", "Деталі:"]
+    if hourly:
+        quote.append(_line("⏰ Погодинні", hourly))
+    if emerg:
+        quote.append(_line("⚠️ Аварійні", emerg))
+    if repair:
+        quote.append(_line("🛠 Ремонтні", repair))
+    if other:
+        quote.append(_line("⚪ Інші", other))
+    if spikes:
+        full = _line("🔌 Стрибки напруги", spike)
+        # Повне вікно ГПВ і окремо хвіст, якого немає в черзі / аваріях / ремонтах.
+        if _fmt_ranges(spikes) != _fmt_ranges(spike):
+            full += (
+                f",❗з яких {h(_fmt_duration(spikes))} "
+                f"({h(_fmt_ranges(spikes))}) поза графіками і ремонтами"
+            )
+        quote.append(full)
     sched = "\n".join([
         f"<b>ОНОВЛЕНИЙ ГРАФІК ВІДКЛЮЧЕНЬ на {h(_fmt_ddmmyyyy(d.ymd))}</b>",
         "",
@@ -909,6 +949,56 @@ def _fresh_decisions(decisions: Sequence[Decision], already: Set[str]) -> List[D
             d.emergency, d.repair, d.other, d.buildings,
         ))
     return fresh
+
+
+def sync_gpv_windows(col, addr: dict, windows: Sequence[Window]) -> None:
+    """Пише вікна ГПВ адреси в gpv_windows, навіть якщо вони цілком у графіку.
+
+    Розсилки немає. /check читає колекцію і показує стрибки.
+    Вікон, яких у цьому прогоні вже немає, для адреси не лишаємо.
+    """
+    if col is None:
+        return
+    city = str(addr.get("city_id") or addr.get("cityId") or (addr.get("city_name") or "")).strip()
+    street = _norm_street(addr.get("street_name") or addr.get("street") or "")
+    num, suf = _parse_house(str(addr.get("house") or addr.get("building") or ""))
+    house = f"{num}{suf}"
+    if not city or not street or not house:
+        return
+    now = datetime.now(timezone.utc)
+    prefix = f"{city}|{street}|{house}|"
+    seen: List[str] = []
+    for ymd, fr, to in windows:
+        _id = f"{prefix}{ymd}|{fr}-{to}"
+        seen.append(_id)
+        try:
+            city_id = int(addr.get("city_id") or addr.get("cityId") or 0) or None
+        except (TypeError, ValueError):
+            city_id = None
+        try:
+            street_id = int(addr.get("street_id") or addr.get("streetId") or 0) or None
+        except (TypeError, ValueError):
+            street_id = None
+        col.update_one(
+            {"_id": _id},
+            {"$set": {
+                "city_id": city_id,
+                "city_name": (addr.get("city_name") or addr.get("city") or "").strip(),
+                "street_id": street_id,
+                "street_name": (addr.get("street_name") or addr.get("street") or "").strip(),
+                "street_norm": street,
+                "house": house,
+                "ymd": ymd,
+                "fr": fr,
+                "to": to,
+                "updated_at": now,
+            }},
+            upsert=True,
+        )
+    query: dict = {"_id": {"$regex": "^" + re.escape(prefix)}}
+    if seen:
+        query["_id"] = {"$regex": "^" + re.escape(prefix), "$nin": seen}
+    col.delete_many(query)
 
 
 def remember_notified(col, tid: int, decisions: Sequence[Decision]) -> None:
@@ -1307,6 +1397,7 @@ def main() -> int:
     db = client[db_name]
     users_col = db["users"]
     notified_col = db[GPV_COLLECTION]
+    windows_col = db[GPV_WINDOWS_COLLECTION]
 
     users = [u for u in users_col.find({"notify": True}) if user_wants_hourly(u)]
     groups: Dict[Tuple[str, int], List[Tuple[dict, dict]]] = {}
@@ -1406,6 +1497,7 @@ def main() -> int:
                 if marker in seen_addr:
                     continue
                 seen_addr.add(marker)
+                sync_gpv_windows(windows_col, addr, collect_addr_windows(outages, addr))
                 alerts, part = decide_address(db, addr, outages, sched_cache=sched_cache)
                 _sum_stats(stats, part)
                 _sum_stats(loc_stats, part)
