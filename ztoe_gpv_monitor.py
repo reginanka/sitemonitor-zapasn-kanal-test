@@ -794,18 +794,18 @@ def _fmt_ddmm(ymd: str) -> str:
 def format_decision(d: Decision) -> str:
     """Раптові / стрибки + зведений графік (погодинні, аварії, ремонти, ГПВ)."""
     hours = _fmt_ranges([(w[1], w[2]) for w in d.windows])
-    lines = [
-        f"📍 {h(addr_line(d.addr))}",
-        f"📅 Прогнозований період: <b>{h(hours)}</b> ({h(_fmt_ddmm(d.ymd))})",
-        (
-            "<blockquote>📌 Через ворожі атаки діють мережеві обмеження: "
-            "окрім погодин. графіків, можливі раптові відключення та стрибки "
-            "напруги. Вимкніть чутливу техніку з розеток, щоб захистити її!</blockquote>"
-        ),
+    note = [
+        "📌 Через ворожі атаки діють мережеві обмеження: "
+        "окрім погодин. графіків, можливі раптові відключення та стрибки "
+        "напруги. Вимкніть чутливу техніку з розеток, щоб захистити її!",
     ]
     if d.buildings:
-        lines.append(f"🔔 для будинків: {h(d.buildings)}")
-    lines.append(f"<b>ОНОВЛЕНИЙ ГРАФІК ВІДКЛЮЧЕНЬ</b> на {h(_fmt_ddmmyyyy(d.ymd))}")
+        note.append(f"🔔 для будинків: {h(d.buildings)}")
+    head = "\n".join([
+        f"📍 {h(addr_line(d.addr))}",
+        f"📅 Прогнозований період: <b>{h(hours)}</b> ({h(_fmt_ddmm(d.ymd))})",
+        "<blockquote expandable>" + "\n".join(note) + "</blockquote>",
+    ])
 
     spike = [(w[1], w[2]) for w in d.windows]
     combined = merge_slots(list(d.slots) + list(d.emergency) + list(d.repair) + list(d.other) + spike)
@@ -819,8 +819,12 @@ def format_decision(d: Decision) -> str:
     if d.other:
         quote.append(f"⚙️ Інші: {h(_fmt_ranges(d.other))} ({h(_fmt_duration(d.other))})")
     quote.append(f"🔌 Стрибки напруги: {h(hours)} ({h(_fmt_duration(spike))})")
-    lines.append("<blockquote>" + "\n".join(quote) + "</blockquote>")
-    return "\n".join(lines)
+    sched = "\n".join([
+        f"<b>ОНОВЛЕНИЙ ГРАФІК ВІДКЛЮЧЕНЬ на {h(_fmt_ddmmyyyy(d.ymd))}</b>",
+        "",
+        *quote,
+    ])
+    return head + "\n\n" + "<blockquote expandable>" + sched + "</blockquote>"
 
 
 def pack_messages(blocks: Sequence[str], header: str, limit: int = TG_TEXT_LIMIT) -> List[str]:
@@ -1801,6 +1805,8 @@ def _self_check() -> None:
     assert "ОНОВЛЕНИЙ ГРАФІК" in text
     assert "13:00-16:10" in text
     assert "для будинків: 33, 51, 11, 16" in text
+    assert "<blockquote expandable>📌 Через ворожі атаки" in text
+    assert text.index("для будинків") < text.index("</blockquote>")
     assert "3 год 10хв" in text
     packed = build_user_messages(alerts)
     assert packed and "Раптові відключення" in packed[0][0][0]
