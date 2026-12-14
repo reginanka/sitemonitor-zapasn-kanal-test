@@ -652,7 +652,7 @@ def dedup_key(kind: str, addr: dict, window: Window) -> str:
 class Decision:
     __slots__ = (
         "kind", "addr", "ymd", "windows", "slots", "queue",
-        "emergency", "repair", "other", "buildings",
+        "emergency", "repair", "other", "buildings", "gpv_all",
     )
 
     def __init__(
@@ -667,6 +667,7 @@ class Decision:
         repair: Optional[List[Slot]] = None,
         other: Optional[List[Slot]] = None,
         buildings: str = "",
+        gpv_all: Optional[List[Window]] = None,
     ):
         self.kind = kind
         self.addr = addr
@@ -678,6 +679,9 @@ class Decision:
         self.repair = list(repair or [])
         self.other = list(other or [])
         self.buildings = buildings
+        # Усі ГПВ адреси за день (і збіжні з чергою). Шапка пуша.
+        # windows лишаються лише розбіжністю — з них «Стрибки».
+        self.gpv_all = list(gpv_all if gpv_all is not None else windows)
 
 
 def decide_address(
@@ -743,6 +747,7 @@ def decide_address(
                 alerts.append(Decision(
                     "appeared", addr, ymd, bad, [], "",
                     em, rp, ot, buildings_label(outages, addr, bad),
+                    day_windows,
                 ))
             continue
         if not label:
@@ -765,6 +770,7 @@ def decide_address(
             alerts.append(Decision(
                 "mismatch", addr, ymd, bad, slots, label,
                 em, rp, ot, buildings_label(outages, addr, bad),
+                day_windows,
             ))
     return alerts, stats
 
@@ -794,7 +800,9 @@ def _fmt_ddmm(ymd: str) -> str:
 
 def format_decision(d: Decision) -> str:
     """Раптові / стрибки + зведений графік (погодинні, аварії, ремонти, ГПВ)."""
-    hours = _fmt_ranges([(w[1], w[2]) for w in d.windows])
+    # Шапка — усі ГПВ адреси за день з API, навіть якщо частина вже в черзі.
+    shown = d.gpv_all or d.windows
+    hours = _fmt_ranges([(w[1], w[2]) for w in shown])
     note = [
         "📌 Через ворожі атаки діють мережеві обмеження: "
         "окрім погодин. графіків, можливі раптові відключення та стрибки "
@@ -946,7 +954,7 @@ def _fresh_decisions(decisions: Sequence[Decision], already: Set[str]) -> List[D
             continue
         fresh.append(Decision(
             d.kind, d.addr, d.ymd, windows, d.slots, d.queue,
-            d.emergency, d.repair, d.other, d.buildings,
+            d.emergency, d.repair, d.other, d.buildings, d.gpv_all,
         ))
     return fresh
 
@@ -1902,6 +1910,32 @@ def _self_check() -> None:
     assert "3 год 10хв" in text
     packed = build_user_messages(alerts)
     assert packed and "Раптові відключення" in packed[0][0][0]
+
+    # шапка: усі ГПВ дня, не лише хвіст. «Стрибки» лишають розбіжність.
+    covered_morning = dict(gpv)
+    covered_morning["dateEvent"] = "2026-11-26T08:00:00+00:00"
+    covered_morning["datePlanIn"] = "2026-11-26T12:00:00+00:00"
+    both_sched = {
+        "date": "2026-11-26",
+        "dates_in_source": ["2026-11-26"],
+        "slots": [
+            {"from": "08:00", "to": "12:00"},
+            {"from": "13:00", "to": "16:00"},
+        ],
+    }
+    alerts, _st = decide_address(
+        None, addr, [covered_morning, stick],
+        sched_cache={"3.1": both_sched},
+        today=datetime(2026, 11, 26, 9, 0),
+    )
+    assert len(alerts) == 1
+    assert alerts[0].windows == [("2026-11-26", "13:00", "16:10")]
+    text = format_decision(alerts[0])
+    head, _, body = text.partition("</blockquote>")
+    assert "08:00-12:00" in head and "13:00-16:10" in head
+    spike_line = next(line for line in body.splitlines() if "Стрибки напруги" in line)
+    assert "08:00-12:00" not in spike_line
+    assert "13:00-16:10" in spike_line
 
     # та сама стирчалка, але аварія закриває хвіст 16:00–16:10 → тиша
     tail = dict(accident)
