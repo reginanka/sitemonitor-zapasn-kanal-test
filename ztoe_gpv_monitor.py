@@ -25,6 +25,8 @@
      не тривога.
   6. Час з API (+00:00 / Z) — київський годинник, без зсуву +2.
      Секунди відрізаються: 13:00:29 і 13:00 — одне й те саме.
+     Вікно сьогодні, чий кінець уже настав, — задня правка: не шлемо
+     (як протухлий старт у моніторі аварій). Те, що ще триває або попереду — шлемо.
   7. Дедуп — колекція user_gpv_notified, не user_outage_notified.
      Ключ пишеться лише після успішної відправки.
 
@@ -684,6 +686,21 @@ class Decision:
         self.gpv_all = list(gpv_all if gpv_all is not None else windows)
 
 
+def window_end_passed(ymd: str, to_hhmm: str, now: datetime) -> bool:
+    """Сьогоднішнє ГПВ, кінець якого вже настав — не сповіщення.
+
+    Завтра і далі — ні. 24:00 цього дня ще не минуло.
+    Рівно в хвилину кінця вікно вже закрите (16:00 при now=16:00).
+    Вікно, яке ще триває (now всередині), не протухле.
+    """
+    if (ymd or "")[:10] != now.strftime("%Y-%m-%d"):
+        return False
+    end_m = _parse_hhmm(to_hhmm)
+    if end_m is None or end_m >= 24 * 60:
+        return False
+    return end_m <= now.hour * 60 + now.minute
+
+
 def decide_address(
     db,
     addr: dict,
@@ -736,6 +753,17 @@ def decide_address(
         if not within_horizon(ymd, today):
             stats["skip_horizon"] += len(day_windows)
             continue
+
+        now = today or kyiv_today()
+        live: List[Window] = []
+        for w in day_windows:
+            if window_end_passed(w[0], w[2], now):
+                stats["skip_past"] += 1
+            else:
+                live.append(w)
+        if not live:
+            continue
+        day_windows = live
 
         if no_gpv:
             em, rp, ot = collect_cover_slots(outages, addr, ymd)
@@ -1830,6 +1858,30 @@ def _self_check() -> None:
     )
     assert len(alerts) == 1 and alerts[0].kind == "mismatch", alerts
     assert alerts[0].windows == [("2026-11-26", "13:00", "16:00")]
+
+    # задня правка: зараз 17:00, вікно 13:00–16:00 уже минуло — тиша
+    alerts, st = decide_address(
+        None, addr, [gpv],
+        sched_cache={"3.1": short},
+        today=datetime(2026, 11, 26, 17, 0),
+    )
+    assert alerts == [] and st["skip_past"] == 1, (alerts, st)
+
+    # вікно ще триває (14:00 всередині 13:00–16:00) — сповіщення лишається
+    alerts, st = decide_address(
+        None, addr, [gpv],
+        sched_cache={"3.1": short},
+        today=datetime(2026, 11, 26, 14, 0),
+    )
+    assert len(alerts) == 1 and alerts[0].windows == [("2026-11-26", "13:00", "16:00")], (alerts, st)
+
+    # рівно в кінці — уже не шлемо
+    alerts, st = decide_address(
+        None, addr, [gpv],
+        sched_cache={"3.1": short},
+        today=datetime(2026, 11, 26, 16, 0),
+    )
+    assert alerts == [] and st["skip_past"] == 1, (alerts, st)
 
     empty_day = dict(covered)
     empty_day["slots"] = []
