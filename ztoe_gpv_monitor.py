@@ -25,8 +25,6 @@
      не тривога.
   6. Час з API (+00:00 / Z) — київський годинник, без зсуву +2.
      Секунди відрізаються: 13:00:29 і 13:00 — одне й те саме.
-     Вікно сьогодні, чий кінець уже настав, — задня правка: не шлемо
-     (як протухлий старт у моніторі аварій). Те, що ще триває або попереду — шлемо.
   7. Дедуп — колекція user_gpv_notified, не user_outage_notified.
      Ключ пишеться лише після успішної відправки.
 
@@ -686,21 +684,6 @@ class Decision:
         self.gpv_all = list(gpv_all if gpv_all is not None else windows)
 
 
-def window_end_passed(ymd: str, to_hhmm: str, now: datetime) -> bool:
-    """Сьогоднішнє ГПВ, кінець якого вже настав — не сповіщення.
-
-    Завтра і далі — ні. 24:00 цього дня ще не минуло.
-    Рівно в хвилину кінця вікно вже закрите (16:00 при now=16:00).
-    Вікно, яке ще триває (now всередині), не протухле.
-    """
-    if (ymd or "")[:10] != now.strftime("%Y-%m-%d"):
-        return False
-    end_m = _parse_hhmm(to_hhmm)
-    if end_m is None or end_m >= 24 * 60:
-        return False
-    return end_m <= now.hour * 60 + now.minute
-
-
 def decide_address(
     db,
     addr: dict,
@@ -753,17 +736,6 @@ def decide_address(
         if not within_horizon(ymd, today):
             stats["skip_horizon"] += len(day_windows)
             continue
-
-        now = today or kyiv_today()
-        live: List[Window] = []
-        for w in day_windows:
-            if window_end_passed(w[0], w[2], now):
-                stats["skip_past"] += 1
-            else:
-                live.append(w)
-        if not live:
-            continue
-        day_windows = live
 
         if no_gpv:
             em, rp, ot = collect_cover_slots(outages, addr, ymd)
@@ -862,39 +834,55 @@ def format_decision(d: Decision) -> str:
 
     ranges_u = f"<u>{h(_fmt_ranges(combined))}</u>"
     dur = h(_fmt_duration(combined))
-    if hourly:
-        summary = f"<b>🪫 Світла не буде ({dur}):</b> {ranges_u}"
-    else:
-        tags = []
-        if emerg:
-            tags.append("⚠️Аварія")
-        if repair:
-            tags.append("🛠Ремонт")
-        if other:
-            tags.append("⚪Інше")
-        if spikes:
-            tags.append("🔌Стрибки")
-        tag_s = f" ({tags[0]})" if len(tags) == 1 else (f" ({', '.join(tags)})" if tags else "")
-        summary = f"{ranges_u} ({dur}){tag_s}"
 
-    quote = [summary, "⬇️⬇️⬇️", "Деталі:"]
+    def _outside_note(full: Sequence[Slot], uncovered: Sequence[Slot]) -> str:
+        """Хвіст ГПВ, якого немає ні в черзі, ні в аварії/ремонті."""
+        if not uncovered:
+            return ""
+        if _fmt_ranges(uncovered) == _fmt_ranges(full):
+            return "❗Весь період поза графіками і ремонтами"
+        return (
+            f"❗з яких {h(_fmt_duration(uncovered))} "
+            f"({h(_fmt_ranges(uncovered))}) поза графіками і ремонтами"
+        )
+
+    # (підпис, слоти для рядка, примітка до хвоста)
+    # Рядок «Стрибки» показує повне вікно розбіжності, не лише хвіст:
+    # хвіст — у примітці, і лише ті шматки, що реально стирчать.
+    rows: List[Tuple[str, Sequence[Slot], str]] = []
     if hourly:
-        quote.append(_line("⏰ Погодинні", hourly))
+        rows.append(("⏰ Погодинні", hourly, ""))
     if emerg:
-        quote.append(_line("⚠️ Аварійні", emerg))
+        rows.append(("⚠️ Аварійні", emerg, ""))
     if repair:
-        quote.append(_line("🛠 Ремонтні", repair))
+        rows.append(("🛠 Ремонтні", repair, ""))
     if other:
-        quote.append(_line("⚪ Інші", other))
+        rows.append(("⚪ Інші", other, ""))
     if spikes:
-        full = _line("🔌 Стрибки напруги", spike)
-        # Повне вікно ГПВ і окремо хвіст, якого немає в черзі / аваріях / ремонтах.
-        if _fmt_ranges(spikes) != _fmt_ranges(spike):
-            full += (
-                f",❗з яких {h(_fmt_duration(spikes))} "
-                f"({h(_fmt_ranges(spikes))}) поза графіками і ремонтами"
-            )
-        quote.append(full)
+        rows.append(("🔌 Стрибки напруги", spike, _outside_note(spike, spikes)))
+
+    # Один тип — не роздуваємо на «⬇️ Деталі» з тим самим інтервалом.
+    if len(rows) == 1:
+        label, _slots, note = rows[0]
+        one = f"{ranges_u} ({dur}) ({label})"
+        if note:
+            one += note
+        quote = [one]
+    else:
+        if hourly:
+            summary = f"<b>🪫 Світла не буде ({dur}):</b> {ranges_u}"
+        else:
+            tags = [label for label, _slots, _note in rows]
+            tag_s = f" ({tags[0]})" if len(tags) == 1 else f" ({', '.join(tags)})"
+            summary = f"{ranges_u} ({dur}){tag_s}"
+        quote = [summary, "⬇️⬇️⬇️", "Деталі:"]
+        for label, slots, note in rows:
+            line = _line(label, slots)
+            if note.startswith("❗з яких"):
+                line += ", " + note
+            elif note:
+                line += " " + note
+            quote.append(line)
     sched = "\n".join([
         f"<b>ОНОВЛЕНИЙ ГРАФІК ВІДКЛЮЧЕНЬ на {h(_fmt_ddmmyyyy(d.ymd))}</b>",
         "",
@@ -1859,30 +1847,6 @@ def _self_check() -> None:
     assert len(alerts) == 1 and alerts[0].kind == "mismatch", alerts
     assert alerts[0].windows == [("2026-11-26", "13:00", "16:00")]
 
-    # задня правка: зараз 17:00, вікно 13:00–16:00 уже минуло — тиша
-    alerts, st = decide_address(
-        None, addr, [gpv],
-        sched_cache={"3.1": short},
-        today=datetime(2026, 11, 26, 17, 0),
-    )
-    assert alerts == [] and st["skip_past"] == 1, (alerts, st)
-
-    # вікно ще триває (14:00 всередині 13:00–16:00) — сповіщення лишається
-    alerts, st = decide_address(
-        None, addr, [gpv],
-        sched_cache={"3.1": short},
-        today=datetime(2026, 11, 26, 14, 0),
-    )
-    assert len(alerts) == 1 and alerts[0].windows == [("2026-11-26", "13:00", "16:00")], (alerts, st)
-
-    # рівно в кінці — уже не шлемо
-    alerts, st = decide_address(
-        None, addr, [gpv],
-        sched_cache={"3.1": short},
-        today=datetime(2026, 11, 26, 16, 0),
-    )
-    assert alerts == [] and st["skip_past"] == 1, (alerts, st)
-
     empty_day = dict(covered)
     empty_day["slots"] = []
     alerts, _st = decide_address(
@@ -1920,6 +1884,8 @@ def _self_check() -> None:
     assert len(alerts) == 1 and alerts[0].kind == "appeared"
     assert "13:00-16:00" in format_decision(alerts[0])
     assert "Стрибки напруги" in format_decision(alerts[0])
+    assert "Весь період поза графіками і ремонтами" in format_decision(alerts[0])
+    assert "⬇️⬇️⬇️" not in format_decision(alerts[0])
     assert "Раптові" not in format_decision(alerts[0])  # заголовок клеїться в build_user_messages
     assert st["appeared_windows"] == 1
 
@@ -1960,6 +1926,9 @@ def _self_check() -> None:
     assert "<blockquote expandable>📌 Через ворожі атаки" in text
     assert text.index("для будинків") < text.index("</blockquote>")
     assert "3 год 10хв" in text
+    assert "⬇️⬇️⬇️" in text
+    assert "з яких 10хв" in text
+    assert "16:00-16:10" in text
     packed = build_user_messages(alerts)
     assert packed and "Раптові відключення" in packed[0][0][0]
 
