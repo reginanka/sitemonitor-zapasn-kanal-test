@@ -883,12 +883,17 @@ def format_decision(d: Decision) -> str:
             elif note:
                 line += " " + note
             quote.append(line)
-    sched = "\n".join([
-        f"<b>ОНОВЛЕНИЙ ГРАФІК ВІДКЛЮЧЕНЬ на {h(_fmt_ddmmyyyy(d.ymd))}</b>",
-        "",
-        *quote,
-    ])
-    return head + "\n\n" + "<blockquote expandable>" + sched + "</blockquote>"
+    title = f"<b>ОНОВЛЕНИЙ ГРАФІК ВІДКЛЮЧЕНЬ на {h(_fmt_ddmmyyyy(d.ymd))}</b>"
+    # Один запис — як у моніторі аварій: заголовок зверху, цитата лише на рядок.
+    if len(rows) == 1:
+        sched = f"{title}\n\n<blockquote>{quote[0]}</blockquote>"
+    else:
+        sched = (
+            "<blockquote expandable>"
+            + "\n".join([title, "", *quote])
+            + "</blockquote>"
+        )
+    return head + "\n\n" + sched
 
 
 def pack_messages(blocks: Sequence[str], header: str, limit: int = TG_TEXT_LIMIT) -> List[str]:
@@ -1886,6 +1891,9 @@ def _self_check() -> None:
     assert "Стрибки напруги" in format_decision(alerts[0])
     assert "Весь період поза графіками і ремонтами" in format_decision(alerts[0])
     assert "⬇️⬇️⬇️" not in format_decision(alerts[0])
+    _one = format_decision(alerts[0])
+    assert _one.index("<b>ОНОВЛЕНИЙ ГРАФІК") < _one.rindex("<blockquote>")
+    assert "<blockquote><b>ОНОВЛЕНИЙ" not in _one.replace("\n", "")
     assert "Раптові" not in format_decision(alerts[0])  # заголовок клеїться в build_user_messages
     assert st["appeared_windows"] == 1
 
